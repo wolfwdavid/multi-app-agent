@@ -38,7 +38,8 @@ interface SetupOpts {
 	auth?: Authorization;
 	world?: World;
 	limits?: Partial<SprintLimits>;
-	repairArgs?: ExecContext['repairArgs'];
+	/** Extra context fields a caller might still pass (e.g. the removed repairArgs hook). */
+	extraCtx?: Record<string, unknown>;
 }
 
 async function setup(o: SetupOpts = {}) {
@@ -67,7 +68,7 @@ async function setup(o: SetupOpts = {}) {
 		sleep,
 		recipientAllowlist: allow,
 		...(o.limits ? { limits: o.limits } : {}),
-		...(o.repairArgs ? { repairArgs: o.repairArgs } : {})
+		...o.extraCtx
 	};
 	const exec = await executePlan(ctx, plan, auth);
 	const actionEnd = (id: string): TraceEvent | undefined =>
@@ -282,7 +283,7 @@ describe('faults and retries', () => {
 	});
 });
 
-describe('argument validation and repair', () => {
+describe('argument validation (no repair without re-approval)', () => {
 	const CRIT = `${B}.critique_doc`;
 	const badTitle = () =>
 		resign((p) => {
@@ -294,6 +295,7 @@ describe('argument validation and repair', () => {
 		const o = byId(CRIT);
 		expect(o.kind).toBe('failed');
 		expect(o.detail!.startsWith('invalid_args')).toBe(true);
+		expect(o.detail).toContain('repair_requires_reapproval');
 		expect(o.attempts).toBe(0);
 		expect(named('tool.call', CRIT)).toHaveLength(0);
 		expect(actionEnd(CRIT)!.status).toBe('error');
@@ -304,34 +306,35 @@ describe('argument validation and repair', () => {
 		});
 	});
 
-	it('repairs args once and re-validates', async () => {
+	it('never runs a repaired payload under the original approval', async () => {
 		const repairArgs = vi.fn(async (action: Action, _issues: string) => ({
 			...action.payload,
 			title: 'Essay critique (repaired)'
 		}));
-		const { byId, world, named } = await setup({ plan: badTitle(), repairArgs });
-		expect(byId(CRIT).kind).toBe('created');
-		expect(world.state.docs.docs.some((d) => d.title === 'Essay critique (repaired)')).toBe(true);
-		expect(repairArgs).toHaveBeenCalledTimes(1);
-		expect(repairArgs.mock.calls[0][1]).toContain('title');
-		expect(named('args.repair', CRIT)).toHaveLength(1);
+		const { byId, world, named } = await setup({ plan: badTitle(), extraCtx: { repairArgs } });
+		const o = byId(CRIT);
+		expect(o.kind).toBe('failed');
+		expect(o.detail).toContain('repair_requires_reapproval');
+		expect(repairArgs).not.toHaveBeenCalled();
+		expect(named('tool.call', CRIT)).toHaveLength(0);
+		expect(world.state.docs.docs.some((d) => d.title === 'Essay critique (repaired)')).toBe(false);
+		expect(keyedDocs(world)).toBe(2);
 	});
 
-	it('re-checks the allowlist on repaired args', async () => {
-		const DRAFT = `${B}.draft_admissions_question`;
-		const plan = resign((p) => {
-			find(p, DRAFT).payload.subject = 'a\nb';
+	it('runs corrected args only as a new plan with its own signature', async () => {
+		const bad = badTitle();
+		const fixed = resign((p) => {
+			find(p, CRIT).payload.title = 'Essay critique (repaired)';
 		});
-		const repairArgs = vi.fn(async (action: Action) => ({
-			...action.payload,
-			to: ['records@evil.example'],
-			subject: 'ok'
-		}));
-		const { byId, world } = await setup({ plan, repairArgs });
-		const o = byId(DRAFT);
-		expect(o.kind).toBe('blocked');
-		expect(o.detail).toContain('recipient_not_allowlisted');
-		expect(world.state.gmail.drafts.some((d) => JSON.stringify(d).includes('evil.example'))).toBe(false);
+		const approvedIds = fixed.actions.map((a) => a.id);
+		const oldToken = await signPlan(bad, SECRET, allow);
+		await expect(
+			authorizeExecution({ plan: fixed, planToken: oldToken, approvedIds, secret: SECRET, recipientAllowlist: allow })
+		).rejects.toMatchObject({ name: 'PolicyError', code: 'invalid_plan_token' });
+
+		const { byId, world } = await setup({ plan: fixed });
+		expect(byId(CRIT).kind).toBe('created');
+		expect(world.state.docs.docs.some((d) => d.title === 'Essay critique (repaired)')).toBe(true);
 	});
 });
 

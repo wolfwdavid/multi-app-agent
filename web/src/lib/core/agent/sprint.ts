@@ -21,7 +21,7 @@ import type { Tracer } from '../trace/tracer.ts';
 import { analyzeGaps } from '../gap/index.ts';
 import { buildPlan } from './planner.ts';
 import { authorizeExecution, recipientAllowlistFromProfile, signPlan } from './policy.ts';
-import { executePlan, type ExecContext } from './executor.ts';
+import { executePlan } from './executor.ts';
 import { buildRunReport, verifyOutcomes } from './verifier.ts';
 import { PolicyError, TRACE, type Authorization, type PlanResult, type SprintLimits } from './types.ts';
 
@@ -37,7 +37,6 @@ export interface SprintRuntime {
 	now?: () => number;
 	sleep?: (ms: number) => Promise<void>;
 	limits?: Partial<SprintLimits>;
-	repairArgs?: ExecContext['repairArgs'];
 }
 
 export function allActionIds(plan: Plan): string[] {
@@ -111,8 +110,7 @@ export async function executeSprint(
 				recipientAllowlist: auth.recipientAllowlist,
 				now: rt.now,
 				sleep: rt.sleep,
-				limits: rt.limits,
-				repairArgs: rt.repairArgs
+				limits: rt.limits
 			},
 			plan,
 			auth
