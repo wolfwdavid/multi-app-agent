@@ -9,7 +9,7 @@ import type { Action, ConnectorErrorInfo, Plan, TraceStatus } from '../schemas.t
 import type { Connectors } from '../connectors/types.ts';
 import type { SpanControl, Tracer } from '../trace/tracer.ts';
 import { getWriteTool, type FoundArtifact } from '../tools/sprint-tools.ts';
-import { checkActionPolicy, topoOrder } from './policy.ts';
+import { topoOrder } from './policy.ts';
 import { toErrorInfo, withRetry, type RetryResult } from './retry.ts';
 import { createLoopGuard, createStepBudget, LoopDetectedError, StepCapError } from './guards.ts';
 import {
@@ -33,8 +33,6 @@ export interface ExecContext {
 	now?: () => number;
 	sleep?: (ms: number) => Promise<void>;
 	limits?: Partial<SprintLimits>;
-	/** Argument repair slot (FakeLLM or real LLM in later phases). One attempt; the result is re-validated and re-policy-checked. */
-	repairArgs?: (action: Action, issues: string) => Promise<Record<string, unknown> | null>;
 }
 
 type Base = Pick<ExecOutcome, 'actionId' | 'app' | 'tool' | 'idempotencyKey'>;
@@ -134,20 +132,16 @@ export async function executePlan(ctx: ExecContext, plan: Plan, auth: Authorizat
 		if (!tool) return blockedOutcome(base, 'unknown_tool', `tool ${action.tool} is not a registered write tool`);
 		const key = action.idempotencyKey;
 
-		// a. Validate args (the key is always forced from the action, so a repair cannot change it).
-		let parsed = tool.input.safeParse({ ...action.payload, key });
+		// a. Validate args. Invalid args fail closed: only the signed, approved payload may run, so a
+		// changed payload needs a new signed plan and a fresh approval, never a repair here.
+		const parsed = tool.input.safeParse({ ...action.payload, key });
 		if (!parsed.success) {
-			const issues = formatIssues(parsed.error);
-			const invalid = (msg: string): ExecOutcome => ({ ...base, kind: 'failed', attempts: 0, detail: `${DETAIL.invalidArgs}: ${msg}` });
-			if (!ctx.repairArgs) return invalid(issues);
-			const repaired = await ctx.repairArgs(action, issues);
-			tracer.event(TRACE.argsRepair, { actionId: action.id, issues, repaired: repaired !== null });
-			if (repaired === null) return invalid(issues);
-			const reparsed = tool.input.safeParse({ ...repaired, key });
-			if (!reparsed.success) return invalid(formatIssues(reparsed.error));
-			const v = checkActionPolicy({ ...action, payload: repaired }, ctx.recipientAllowlist);
-			if (v) return blockedOutcome(base, v.code, v.reason);
-			parsed = reparsed;
+			return {
+				...base,
+				kind: 'failed',
+				attempts: 0,
+				detail: `${DETAIL.invalidArgs}: ${formatIssues(parsed.error)} (${DETAIL.repairNeedsApproval})`
+			};
 		}
 		const args = parsed.data as Record<string, unknown>;
 
