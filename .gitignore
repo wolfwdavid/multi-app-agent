@@ -9,3 +9,8 @@ venv/
 flagged/
 node_modules/
 .DS_Store
+
+# local planning notes
+CLAUDE.md
+.claude/
+tasks/*.md
